@@ -480,3 +480,139 @@ async def test_send_file_to_forum_uses_create_thread(monkeypatch):
     assert calls["name"] == "ファイル題名"
     assert calls["file"].filename == "a.txt"
     assert [t.name for t in calls["applied_tags"]] == ["画像"]
+
+
+# ---------------- member tokens / signatures ----------------
+
+MEMBER_TOKEN = "member-secret-token"
+INTERNAL_TOKEN = "internal-secret-token"
+
+
+def make_member_cfg(**overrides):
+    cfg = make_cfg()
+    cfg.update({
+        "internal_token": INTERNAL_TOKEN,
+        "member_tokens": bridge_mod.parse_member_tokens([
+            {"name": "family-a",
+             "token_hash": bridge_mod._token_hash(MEMBER_TOKEN)},
+        ]),
+        "owner_signature_name": "",
+        "require_member_token_for_send": False,
+    })
+    cfg.update(overrides)
+    return cfg
+
+
+@pytest.fixture()
+async def member_client(tmp_path):
+    q = bridge_mod.Queue(str(tmp_path / "q.db"))
+    b = bridge_mod.Bridge(make_member_cfg(), q)
+    app = bridge_mod.create_app(b)
+    async with TestClient(TestServer(app)) as c:
+        c.queue = q
+        yield c
+
+
+def test_parse_member_tokens_hashes_and_drops_junk():
+    members = bridge_mod.parse_member_tokens(
+        '[{"name": "a", "token": "plain"}, {"name": "a", "token": "x"},'
+        ' {"name": "", "token": "y"}, "junk"]'
+    )
+    assert [m["name"] for m in members] == ["a"]
+    assert members[0]["token_hash"] == bridge_mod._token_hash("plain")
+    assert "plain" not in str(members)
+    assert bridge_mod.parse_member_tokens("not json") == []
+    assert bridge_mod.parse_member_tokens("") == []
+
+
+def test_apply_signature_label_empty_and_no_stacking():
+    assert bridge_mod.apply_signature_label("a", "") == "— a"
+    assert bridge_mod.apply_signature_label("a", None) == "— a"
+    assert bridge_mod.apply_signature_label("a", "hi") == "hi\n\n— a"
+    assert bridge_mod.apply_signature_label("a", "hi\n\n— a") == "hi\n\n— a"
+    assert bridge_mod.apply_signature_label("", "hi") == "hi"
+
+
+async def test_member_token_send_is_signed(member_client):
+    r = await member_client.post(
+        "/send",
+        json={"channel_id": CHAN, "content": "hello", "dedupe_id": "m-1"},
+        headers={"X-Discord-Bridge-Token": MEMBER_TOKEN},
+    )
+    assert r.status == 200
+    row = member_client.queue.conn.execute(
+        "SELECT content FROM outbox WHERE dedupe_id=?", ("m-1",)
+    ).fetchone()
+    assert row[0] == "hello\n\n— family-a"
+
+
+async def test_member_token_attachment_only_gets_signature(member_client):
+    form = send_file_form(channel_id=CHAN, dedupe_id="m-2")
+    r = await member_client.post(
+        "/send_file", data=form,
+        headers={"X-Discord-Bridge-Token": MEMBER_TOKEN},
+    )
+    assert r.status == 200
+    row = member_client.queue.conn.execute(
+        "SELECT content FROM outbox WHERE dedupe_id=?", ("m-2",)
+    ).fetchone()
+    assert row[0] == "— family-a"
+
+
+async def test_member_token_cannot_read_queue(member_client):
+    r = await member_client.get(
+        "/pending", headers={"X-Discord-Bridge-Token": MEMBER_TOKEN})
+    assert r.status == 403
+    r = await member_client.post(
+        "/send",
+        json={"channel_id": CHAN, "content": "x", "dedupe_id": "m-3"},
+        headers={"X-Discord-Bridge-Token": "wrong"},
+    )
+    assert r.status == 401
+
+
+async def test_require_member_token_refuses_queue_token_send(tmp_path):
+    q = bridge_mod.Queue(str(tmp_path / "q.db"))
+    cfg = make_member_cfg(require_member_token_for_send=True)
+    b = bridge_mod.Bridge(cfg, q)
+    async with TestClient(TestServer(bridge_mod.create_app(b))) as c:
+        payload = {"channel_id": CHAN, "content": "hi", "dedupe_id": "r-1"}
+        # Plain queue token: refused.
+        r = await c.post("/send", json=payload,
+                         headers={"X-Queue-Token": TOKEN})
+        assert r.status == 403
+        # Member token: allowed.
+        r = await c.post(
+            "/send", json=payload,
+            headers={"X-Discord-Bridge-Token": MEMBER_TOKEN})
+        assert r.status == 200
+        # Integration (internal token): allowed.
+        payload = dict(payload, dedupe_id="r-2")
+        r = await c.post(
+            "/send", json=payload,
+            headers={"X-Queue-Token": TOKEN,
+                     "X-Bridge-Internal-Token": INTERNAL_TOKEN})
+        assert r.status == 200
+        # Wrong internal token never falls through to queue auth.
+        payload = dict(payload, dedupe_id="r-3")
+        r = await c.post(
+            "/send", json=payload,
+            headers={"X-Queue-Token": TOKEN,
+                     "X-Bridge-Internal-Token": "wrong"})
+        assert r.status == 401
+        # Queue reads still work with the queue token.
+        r = await c.get("/pending", headers={"X-Queue-Token": TOKEN})
+        assert r.status == 200
+
+
+async def test_queue_token_send_signed_when_members_configured(member_client):
+    r = await member_client.post(
+        "/send",
+        json={"channel_id": CHAN, "content": "hi", "dedupe_id": "q-1"},
+        headers={"X-Queue-Token": TOKEN},
+    )
+    assert r.status == 200
+    row = member_client.queue.conn.execute(
+        "SELECT content FROM outbox WHERE dedupe_id=?", ("q-1",)
+    ).fetchone()
+    assert row[0] == "hi\n\n— owner"

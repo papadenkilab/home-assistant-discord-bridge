@@ -19,6 +19,10 @@ API の詳細仕様（エンドポイント一覧、権限と機能の対応、�
 - `allowed_user_id`：許可する Discord ユーザー ID（カンマ区切りで複数人指定可）。リストに無い人の発言は、内容を保存せず破棄します
 - `allowed_guild_ids`：対象サーバー ID（カンマ区切りで複数可）。空欄なら Bot が参加する全サーバーが対象
 - `queue_token`：アシスタント ↔ アドオン間 API の共有トークン。長いランダム文字列を自分で決めて入力する（クライアント側の設定と一致させる）
+- `internal_token`：統合を識別する内部トークン。統合オプションの内部トークンと同じ値を設定する
+- `member_tokens`：メンバー別投稿トークン。JSON 配列で `[{"name":"family-a","token_hash":"sha256:<hex>","signature_name":""}]` の形（`token` に平文を書くこともできるが、ハッシュ推奨。ハッシュは `printf %s 'トークン' | sha256sum` で作れる）。メンバートークン（`X-Discord-Bridge-Token` ヘッダ）での投稿には署名が自動で付き、キュー閲覧や管理 API には使えない
+- `owner_signature_name`：キュートークン送信に付ける署名表記。空でメンバー設定がある場合は `owner` になる
+- `require_member_token_for_send`：有効にするとキュートークン単独の `/send`・`/send_file` を 403 で拒否する（メンバートークンと、内部トークンを付けた統合経由のみ投稿可）。有効化前に統合側へ内部トークンを設定すること
 - `retention_days`：処理済みメッセージを保持する日数（既定 7）
 - `log_level`：ログの詳細度（既定 info）
 

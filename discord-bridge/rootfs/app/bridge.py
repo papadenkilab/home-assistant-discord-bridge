@@ -18,6 +18,14 @@ Endpoints:
                                   25 MB), content? (optional text),
                                   in_reply_to?, title?
 
+Posting identity: /send and /send_file also accept a per-member
+token (X-Discord-Bridge-Token, configured via member_tokens); the
+member's signature is appended server-side, including for
+attachment-only posts. The integration identifies itself with
+X-Bridge-Internal-Token (internal_token option). With
+require_member_token_for_send on, plain queue-token sends are
+refused, so nobody can post unsigned by bypassing the integration.
+
   When channel_id is a forum channel, /send and /send_file create a
   forum post (thread) instead of a plain message: `title` becomes the
   post title (default: the first line of the content).
@@ -71,7 +79,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 DISCORD_LIMIT = 2000
 # Discord's per-file upload cap for bots in normal channels is 25 MB.
 MAX_FILE_SIZE = 25 * 1024 * 1024
@@ -81,6 +89,9 @@ MAX_FILE_SIZE = 25 * 1024 * 1024
 MAX_REQUEST_SIZE = MAX_FILE_SIZE + 1024 * 1024
 
 log = logging.getLogger("bridge")
+
+# Request key holding the authenticated (kind, member) actor.
+ACTOR_KEY = web.RequestKey("bridge_actor", tuple)
 
 
 def utcnow():
@@ -100,6 +111,14 @@ def load_config():
         "allowed_user_id": str(opts.get("allowed_user_id", "") or opts.get("allowed_user_ids", "") or ""),
         "allowed_guild_ids": str(opts.get("allowed_guild_ids", "") or ""),
         "queue_token": os.environ.get("QUEUE_TOKEN", opts.get("queue_token", "")),
+        "internal_token": os.environ.get(
+            "INTERNAL_TOKEN", opts.get("internal_token", "")),
+        "member_tokens": parse_member_tokens(
+            os.environ.get("MEMBER_TOKENS", opts.get("member_tokens", ""))),
+        "owner_signature_name": str(
+            opts.get("owner_signature_name", "") or "").strip(),
+        "require_member_token_for_send": bool(
+            opts.get("require_member_token_for_send", False)),
         "retention_days": int(opts.get("retention_days", 7) or 7),
         "log_level": str(opts.get("log_level", "info") or "info"),
         "db_path": os.environ.get("BRIDGE_DB", "/data/queue.db"),
@@ -114,6 +133,109 @@ def load_config():
 
 def parse_id_list(text):
     return {part.strip() for part in str(text or "").split(",") if part.strip()}
+
+
+def _token_hash(token):
+    return "sha256:" + hashlib.sha256(str(token).encode()).hexdigest()
+
+
+def parse_member_tokens(raw):
+    """Parse the member_tokens option into a list of member dicts.
+
+    JSON list of {"name", "token_hash" (preferred, "sha256:<hex>") or
+    "token", "signature" (default true), "signature_name"}. Only
+    hashes are kept in memory; a plain "token" is hashed on load.
+    Unusable entries are dropped (fail closed: their token simply
+    will not authenticate).
+    """
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return []
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            log.warning("member_tokens is not valid JSON; ignoring it")
+            return []
+    if not isinstance(raw, list):
+        return []
+    members = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        token_hash = str(item.get("token_hash") or "").strip()
+        if not token_hash and item.get("token"):
+            token_hash = _token_hash(item["token"])
+        if token_hash and not token_hash.startswith("sha256:"):
+            token_hash = "sha256:" + token_hash
+        if not name or not token_hash or name in seen:
+            continue
+        seen.add(name)
+        members.append({
+            "name": name,
+            "token_hash": token_hash,
+            "signature": bool(item.get("signature", True)),
+            "signature_name": str(item.get("signature_name") or "").strip(),
+        })
+    return members
+
+
+def find_member_by_token(members, token):
+    """Constant-time-ish member lookup by presented token."""
+    if not token:
+        return None
+    wanted = _token_hash(token)
+    found = None
+    for member in members or []:
+        if hmac.compare_digest(wanted, member["token_hash"]):
+            found = member
+    return found
+
+
+def apply_signature_label(label, content):
+    """Append "— label"; empty content becomes the footer alone.
+
+    Re-applying the same footer is a no-op so signatures never stack
+    when the integration already signed the post.
+    """
+    label = str(label or "").strip()
+    if not label:
+        return content
+    footer = "— " + label
+    if content is None or (isinstance(content, str) and not content.strip()):
+        return footer
+    if not isinstance(content, str):
+        return content
+    # Already signed (by anyone, e.g. the integration): never stack.
+    if re.search(r"(?:^|\n\n)— [^\n]+$", content.rstrip()):
+        return content
+    return "%s\n\n%s" % (content, footer)
+
+
+def actor_signature_label(cfg, actor):
+    """Signature label for an authenticated posting actor.
+
+    ``actor`` is (kind, member): member posts use the member label,
+    internal (integration) posts keep the signature the integration
+    already applied (owner label only fills in when configured),
+    and plain queue-token posts are signed with the owner label --
+    or "owner" when members are configured -- so that path cannot
+    post unsigned either. The legacy setup (no members, no owner
+    label) stays unsigned.
+    """
+    kind, member = actor
+    if kind == "member" and member is not None:
+        if not member.get("signature", True):
+            return ""
+        return member.get("signature_name") or member["name"]
+    label = str(cfg.get("owner_signature_name") or "").strip()
+    if label:
+        return label
+    if kind in ("queue", "internal") and cfg.get("member_tokens"):
+        return "owner"
+    return ""
 
 
 def is_allowed(author_id, channel_id, guild_id, is_dm, author_is_bot, is_self,
@@ -546,16 +668,60 @@ def discord_error_response(exc):
         {"error": "discord_error", "detail": str(exc)}, status=502)
 
 
-def require_token(bridge):
+def authenticate(bridge, request, allow_member=False):
+    """Authenticate an API caller.
+
+    Returns ((kind, member), None) or (None, error_response). Kinds:
+    "member" (per-member token, posting endpoints only), "internal"
+    (the integration, via internal_token) and "queue" (the shared
+    queue token). A presented member/internal token must match; it
+    never falls through to queue-token auth.
+    """
+    cfg = bridge.cfg
+    member_token = request.headers.get("X-Discord-Bridge-Token", "")
+    if member_token:
+        member = find_member_by_token(cfg.get("member_tokens"), member_token)
+        if member is None:
+            return None, web.json_response(
+                {"error": "invalid member token"}, status=401)
+        if not allow_member:
+            return None, web.json_response(
+                {"error": "member token may only post"}, status=403)
+        return ("member", member), None
+    internal = request.headers.get("X-Bridge-Internal-Token", "")
+    if internal:
+        configured = str(cfg.get("internal_token") or "")
+        if not configured or not hmac.compare_digest(internal, configured):
+            return None, web.json_response(
+                {"error": "unauthorized"}, status=401)
+        return ("internal", None), None
+    token = cfg.get("queue_token") or ""
+    if not token:
+        return None, web.json_response(
+            {"error": "queue_token not configured"}, status=503)
+    supplied = request.headers.get("X-Queue-Token", "")
+    if not hmac.compare_digest(supplied, token):
+        return None, web.json_response({"error": "unauthorized"}, status=401)
+    if allow_member and cfg.get("require_member_token_for_send"):
+        # Posting with only the shared queue token would bypass
+        # member attribution/signature; refuse it. The integration
+        # (internal token) and member tokens still work.
+        return None, web.json_response(
+            {"error": "member token required for posting",
+             "detail": "use X-Discord-Bridge-Token or post via the "
+                       "integration"},
+            status=403)
+    return ("queue", None), None
+
+
+def require_token(bridge, allow_member=False):
     def decorator(handler):
         async def wrapper(request):
-            token = bridge.cfg["queue_token"]
-            if not token:
-                return web.json_response(
-                    {"error": "queue_token not configured"}, status=503)
-            supplied = request.headers.get("X-Queue-Token", "")
-            if not hmac.compare_digest(supplied, token):
-                return web.json_response({"error": "unauthorized"}, status=401)
+            actor, error = authenticate(
+                bridge, request, allow_member=allow_member)
+            if error is not None:
+                return error
+            request[ACTOR_KEY] = actor
             return await handler(request)
         return wrapper
     return decorator
@@ -589,11 +755,13 @@ def create_app(bridge):
         done = q.ack(ids)
         return web.json_response({"acked": done})
 
-    @require_token(bridge)
+    @require_token(bridge, allow_member=True)
     async def send(request):
         body = await request.json()
         channel_id = str(body.get("channel_id", ""))
-        content = body.get("content", "")
+        content = apply_signature_label(
+            actor_signature_label(bridge.cfg, request[ACTOR_KEY]),
+            body.get("content", ""))
         dedupe_id = body.get("dedupe_id", "")
         in_reply_to = body.get("in_reply_to")
         title = body.get("title")
@@ -627,7 +795,7 @@ def create_app(bridge):
         q.outbox_put(dedupe_id, channel_id, content, sent_id, status="sent")
         return web.json_response({"sent_message_id": sent_id, "status": "sent"})
 
-    @require_token(bridge)
+    @require_token(bridge, allow_member=True)
     async def send_file(request):
         """POST /send_file - multipart/form-data with one attachment.
 
@@ -672,7 +840,10 @@ def create_app(bridge):
                 {"error": "file too large",
                  "detail": "request exceeds the upload limit"}, status=400)
         channel_id = fields.get("channel_id", "")
-        content = fields.get("content", "")
+        # Attachment-only posts still get the signature as content.
+        content = apply_signature_label(
+            actor_signature_label(bridge.cfg, request[ACTOR_KEY]),
+            fields.get("content", ""))
         dedupe_id = fields.get("dedupe_id", "")
         in_reply_to = fields.get("in_reply_to") or None
         if not channel_id or not dedupe_id or data is None:

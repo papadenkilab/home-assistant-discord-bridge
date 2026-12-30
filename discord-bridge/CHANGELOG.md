@@ -1,3 +1,18 @@
+## 1.4.0
+
+- Per-member posting tokens (`member_tokens` option, JSON list with
+  SHA-256 token hashes): `/send` and `/send_file` accept
+  `X-Discord-Bridge-Token` and append the member signature
+  server-side, including attachment-only posts. Member tokens
+  cannot read the queue or use the management API.
+- `internal_token` option identifies the integration (owner path).
+  With `require_member_token_for_send` on, plain queue-token sends
+  are refused with 403, so posting cannot bypass member
+  attribution/signature by calling the add-on directly.
+- Queue-token sends are signed with `owner_signature_name` (or
+  "owner" when members are configured).
+- Tests 41 (stubbed).
+
 ## 1.3.2
 
 - Fix forum posting: discord.py's ForumChannel has no `create_post`
